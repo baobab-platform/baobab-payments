@@ -18,24 +18,31 @@ RUN touch src/main.rs src/lib.rs \
  && target/release/baobab-payments contract-conformance /authority-contract-cases.json \
  && cp target/release/baobab-payments /baobab-payments
 
-# CVE-2026-75804 and CVE-2026-84782 (HIGH): the pinned distroless base (and
-# its current digest) ships libssl3t64 3.5.7-1~deb13u2; Debian fixed both in
-# 3.5.7-1~deb13u3. baobab-payments uses rustls and never loads libssl, but
-# the library still ships in the image, so it is replaced with the current
-# trixie-security build, fetched through apt's signed repository metadata in
-# the already-pinned trixie build image. The guard fails the build unless the
-# fetched version is at least the fixed one. Remove this stage once the
-# distroless digest ships libssl3t64 >= 3.5.7-1~deb13u3.
-FROM rust:1.98-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546 AS libssl
+# The pinned distroless Debian 13 base still contains three fixed-version
+# findings: libssl3t64 (CVE-2026-75804, CVE-2026-84782), libzstd1
+# (CVE-2026-124851) and zlib1g (CVE-2026-95839). Payments uses rustls, but
+# the runtime image still carries these libraries. Replace them with current
+# Debian Trixie security packages fetched through the signed apt metadata in
+# the already-pinned build image. Fail closed unless every package reaches
+# the fixed version; remove this stage when the distroless digest includes them.
+FROM rust:1.98-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546 AS runtime-security-libs
 RUN set -eu; apt-get update; \
-    apt-get install -y --no-install-recommends --reinstall --download-only libssl3t64; \
-    deb=$(ls /var/cache/apt/archives/libssl3t64_*.deb); \
-    version=$(dpkg-deb -f "$deb" Version); \
-    dpkg --compare-versions "$version" ge 3.5.7-1~deb13u3 \
-      || { echo "libssl3t64 $version is older than the fixed 3.5.7-1~deb13u3" >&2; exit 1; }; \
+    apt-get install -y --no-install-recommends --reinstall --download-only libssl3t64 libzstd1 zlib1g; \
     mkdir -p /out/var/lib/dpkg/status.d; \
-    dpkg-deb -x "$deb" /out; \
-    { dpkg-deb -f "$deb"; } > /out/var/lib/dpkg/status.d/libssl3t64; \
+    for package in libssl3t64 libzstd1 zlib1g; do \
+      deb=$(find /var/cache/apt/archives -maxdepth 1 -type f -name "${package}_*.deb" -print -quit); \
+      test -n "$deb" || { echo "missing downloaded package: $package" >&2; exit 1; }; \
+      version=$(dpkg-deb -f "$deb" Version); \
+      case "$package" in \
+        libssl3t64) minimum=3.5.7-1~deb13u3 ;; \
+        libzstd1) minimum=1.5.7+dfsg-1+deb13u1 ;; \
+        zlib1g) minimum=1:1.3.dfsg+really1.3.1-1+deb13u1 ;; \
+      esac; \
+      dpkg --compare-versions "$version" ge "$minimum" \
+        || { echo "$package $version is older than fixed $minimum" >&2; exit 1; }; \
+      dpkg-deb -x "$deb" /out; \
+      dpkg-deb -f "$deb" > "/out/var/lib/dpkg/status.d/$package"; \
+    done; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb
 
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:83b9b50586253821cf63ffcec87d3d94265a093ad30da232039af962dd8f4edf
@@ -48,7 +55,7 @@ LABEL org.opencontainers.image.title="baobab-payments" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.vendor="Baobab Platform"
-COPY --from=libssl /out/ /
+COPY --from=runtime-security-libs /out/ /
 COPY --from=build /baobab-payments /usr/local/bin/baobab-payments
 USER 65532:65532
 EXPOSE 8080
