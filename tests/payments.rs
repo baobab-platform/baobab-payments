@@ -722,7 +722,10 @@ async fn multiple_partial_refunds_have_distinct_identity_and_per_request_idempot
     .await;
     assert_eq!(replay.status, 201, "{}", replay.body);
     assert_eq!(replay.headers["idempotent-replayed"], "true");
-    assert_eq!(replay.body, first.body, "a retry returns the original Refund identity");
+    assert_eq!(
+        replay.body, first.body,
+        "a retry returns the original Refund identity"
+    );
 
     let reused_key = send(
         &h.app,
@@ -816,8 +819,10 @@ async fn multiple_partial_refunds_have_distinct_identity_and_per_request_idempot
 
     let types = events_conform(&h, TENANT);
     assert_eq!(
-        types.iter().filter(|kind| kind.as_str() ==
-            "com.baobab-platform.payments.payment.refunded.v1").count(),
+        types
+            .iter()
+            .filter(|kind| kind.as_str() == "com.baobab-platform.payments.payment.refunded.v1")
+            .count(),
         3,
         "the idempotent replay and refused over-refund must not publish duplicate refund events"
     );
