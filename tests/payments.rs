@@ -664,3 +664,166 @@ async fn health_problems_and_correlation() {
     assert_problem(&large, 413, "PAYLOAD_TOO_LARGE");
     let _: Value = large.body;
 }
+
+#[tokio::test]
+async fn multiple_partial_refunds_have_distinct_identity_and_per_request_idempotency() {
+    let h = harness();
+    let bearer = token();
+    let created = send(
+        &h.app,
+        "POST",
+        "/v1/payment-intents",
+        Some(&bearer),
+        Some(&new_key()),
+        Some(intent_request("AUTOMATIC")),
+    )
+    .await;
+    assert_eq!(created.status, 201, "{}", created.body);
+    let intent_id = created.body["payment_intent_id"].as_str().unwrap();
+    let confirmed = send(
+        &h.app,
+        "POST",
+        &format!("/v1/payment-intents/{intent_id}/confirm"),
+        Some(&bearer),
+        Some(&new_key()),
+        Some(json!({ "tenant_id": TENANT, "payment_method_reference": "pm_tok_partial_refunds" })),
+    )
+    .await;
+    assert_eq!(confirmed.status, 200, "{}", confirmed.body);
+    assert_eq!(confirmed.body["status"], "SUCCEEDED");
+    let payment_id = confirmed.body["payment_id"].as_str().unwrap().to_string();
+
+    let first_key = new_key();
+    let first_request = json!({
+        "tenant_id": TENANT,
+        "amount_minor": 60000,
+        "reason": "First partial return"
+    });
+    let first = send(
+        &h.app,
+        "POST",
+        &format!("/v1/payments/{payment_id}/refunds"),
+        Some(&bearer),
+        Some(&first_key),
+        Some(first_request.clone()),
+    )
+    .await;
+    assert_eq!(first.status, 201, "{}", first.body);
+    assert_conforms(&contracts::def(contracts::PAYMENT, "Refund"), &first.body);
+
+    let replay = send(
+        &h.app,
+        "POST",
+        &format!("/v1/payments/{payment_id}/refunds"),
+        Some(&bearer),
+        Some(&first_key),
+        Some(first_request),
+    )
+    .await;
+    assert_eq!(replay.status, 201, "{}", replay.body);
+    assert_eq!(replay.headers["idempotent-replayed"], "true");
+    assert_eq!(
+        replay.body, first.body,
+        "a retry returns the original Refund identity"
+    );
+
+    let reused_key = send(
+        &h.app,
+        "POST",
+        &format!("/v1/payments/{payment_id}/refunds"),
+        Some(&bearer),
+        Some(&first_key),
+        Some(json!({
+            "tenant_id": TENANT,
+            "amount_minor": 60001,
+            "reason": "Different command"
+        })),
+    )
+    .await;
+    assert_problem(&reused_key, 409, "IDEMPOTENCY_KEY_REUSED");
+
+    let second = send(
+        &h.app,
+        "POST",
+        &format!("/v1/payments/{payment_id}/refunds"),
+        Some(&bearer),
+        Some(&new_key()),
+        Some(json!({
+            "tenant_id": TENANT,
+            "amount_minor": 90000,
+            "reason": "Second partial return"
+        })),
+    )
+    .await;
+    assert_eq!(second.status, 201, "{}", second.body);
+    assert_conforms(&contracts::def(contracts::PAYMENT, "Refund"), &second.body);
+
+    let event_count_before_over_refund = h.service.events(TENANT).len();
+    let over_refund = send(
+        &h.app,
+        "POST",
+        &format!("/v1/payments/{payment_id}/refunds"),
+        Some(&bearer),
+        Some(&new_key()),
+        Some(json!({
+            "tenant_id": TENANT,
+            "amount_minor": 100001,
+            "reason": "Exceeds remaining captured amount"
+        })),
+    )
+    .await;
+    assert_problem(&over_refund, 422, "REFUND_EXCEEDS_CAPTURED");
+    assert_eq!(
+        h.service.events(TENANT).len(),
+        event_count_before_over_refund,
+        "a refused over-refund creates neither a Refund event nor a financial state change"
+    );
+
+    let third = send(
+        &h.app,
+        "POST",
+        &format!("/v1/payments/{payment_id}/refunds"),
+        Some(&bearer),
+        Some(&new_key()),
+        Some(json!({
+            "tenant_id": TENANT,
+            "amount_minor": 100000,
+            "reason": "Final partial return"
+        })),
+    )
+    .await;
+    assert_eq!(third.status, 201, "{}", third.body);
+    assert_conforms(&contracts::def(contracts::PAYMENT, "Refund"), &third.body);
+
+    let refund_ids = [
+        first.body["refund_id"].as_str().unwrap(),
+        second.body["refund_id"].as_str().unwrap(),
+        third.body["refund_id"].as_str().unwrap(),
+    ];
+    assert_ne!(refund_ids[0], refund_ids[1]);
+    assert_ne!(refund_ids[0], refund_ids[2]);
+    assert_ne!(refund_ids[1], refund_ids[2]);
+
+    let payment = send(
+        &h.app,
+        "GET",
+        &format!("/v1/tenants/{TENANT}/payments/{payment_id}"),
+        Some(&bearer),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(payment.status, 200, "{}", payment.body);
+    assert_eq!(payment.body["status"], "REFUNDED");
+    assert_eq!(payment.body["refunded_amount_minor"], 250000);
+
+    let types = events_conform(&h, TENANT);
+    assert_eq!(
+        types
+            .iter()
+            .filter(|kind| kind.as_str() == "com.baobab-platform.payments.payment.refunded.v1")
+            .count(),
+        3,
+        "the idempotent replay and refused over-refund must not publish duplicate refund events"
+    );
+}
