@@ -2,7 +2,7 @@
 # baobab-payments: the Baobab Payment API (ADR-PAY-0001) with the sandbox provider.
 # Base images are pinned by tag and digest; never latest.
 
-FROM rust:1.98-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546 AS build
+FROM rust:1.101-trixie@sha256:5acc77a1b13f4770295cabb9bec92ad15fea1f773af2e468a26af954b2fb31be AS build
 WORKDIR /src
 # Dependencies first, so source changes reuse the cached dependency layer.
 COPY Cargo.toml Cargo.lock ./
@@ -25,7 +25,7 @@ RUN touch src/main.rs src/lib.rs \
 # Debian Trixie security packages fetched through the signed apt metadata in
 # the already-pinned build image. Fail closed unless every package reaches
 # the fixed version; remove this stage when the distroless digest includes them.
-FROM rust:1.98-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546 AS runtime-security-libs
+FROM rust:1.101-trixie@sha256:5acc77a1b13f4770295cabb9bec92ad15fea1f773af2e468a26af954b2fb31be AS runtime-security-libs
 RUN set -eu; apt-get update; \
     apt-get install -y --no-install-recommends --reinstall --download-only libssl3t64 libzstd1 zlib1g; \
     mkdir -p /out/var/lib/dpkg/status.d; \
